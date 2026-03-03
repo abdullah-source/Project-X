@@ -11,13 +11,15 @@ from datetime import datetime
 import sys
 import os
 
-# Add parent directory to path for trade_bot imports
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Add project root to path
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, project_root)
+sys.path.insert(0, os.path.join(project_root, 'trade_bot'))
 
-from trade_bot.data_fetcher import DataFetcher
-from trade_bot.strategies.rsi_strategy import RSIStrategy
-from trade_bot.paper_trader import PaperTrader
-from trade_bot.config import Config
+# Now import trade_bot modules
+import ccxt
+import pandas as pd
+import numpy as np
 
 app = FastAPI(
     title="Trade Bot API",
@@ -54,6 +56,35 @@ class TradeSession(BaseModel):
     balance: float
     position: float
 
+def calculate_rsi(data, window=14):
+    """Calculate RSI technical indicator"""
+    delta = data.diff()
+    gain = (delta.where(delta > 0, 0)).fillna(0)
+    loss = (-delta.where(delta < 0, 0)).fillna(0)
+
+    avg_gain = gain.ewm(alpha=1/window, min_periods=window, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/window, min_periods=window, adjust=False).mean()
+
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
+
+def fetch_ohlcv(symbol="BTC/USDT", timeframe="1m", limit=100):
+    """Fetch OHLCV data from exchange"""
+    try:
+        exchange = ccxt.kraken()
+        ohlcv = exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
+
+        if not ohlcv:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+        df.set_index('timestamp', inplace=True)
+        return df
+    except Exception as e:
+        print(f"Error fetching data: {e}")
+        return pd.DataFrame()
+
 @app.get("/")
 async def root():
     return {"message": "Trade Bot API", "status": "running", "version": "1.0.0"}
@@ -66,8 +97,7 @@ async def health_check():
 async def get_market_data(symbol: str = "BTC/USDT", timeframe: str = "1m", limit: int = 100):
     """Fetch OHLCV market data"""
     try:
-        fetcher = DataFetcher()
-        df = fetcher.fetch_ohlcv(symbol=symbol, timeframe=timeframe, limit=limit)
+        df = fetch_ohlcv(symbol=symbol, timeframe=timeframe, limit=limit)
 
         if df.empty:
             raise HTTPException(status_code=404, detail="No data found")
@@ -87,8 +117,7 @@ async def get_market_data(symbol: str = "BTC/USDT", timeframe: str = "1m", limit
 async def run_backtest(request: BacktestRequest):
     """Run a backtest simulation"""
     try:
-        fetcher = DataFetcher()
-        df = fetcher.fetch_ohlcv(
+        df = fetch_ohlcv(
             symbol=request.symbol,
             timeframe=request.timeframe,
             limit=request.limit
@@ -97,11 +126,8 @@ async def run_backtest(request: BacktestRequest):
         if df.empty:
             raise HTTPException(status_code=404, detail="No data fetched")
 
-        strategy = RSIStrategy(
-            period=request.rsi_period,
-            overbought=request.rsi_overbought,
-            oversold=request.rsi_oversold
-        )
+        # Calculate RSI
+        df['rsi'] = calculate_rsi(df['close'], request.rsi_period)
 
         balance = request.initial_balance
         position = 0.0
@@ -112,11 +138,17 @@ async def run_backtest(request: BacktestRequest):
             if i < request.rsi_period:
                 continue
 
-            subset = df.iloc[:i+1].copy()
-            current_price = subset['close'].iloc[-1]
-            timestamp = subset.index[-1]
+            row = df.iloc[i]
+            current_price = row['close']
+            rsi = row['rsi']
+            timestamp = df.index[i]
 
-            signal = strategy.analyze(subset)
+            # Generate signal
+            signal = None
+            if rsi < request.rsi_oversold and balance > 0:
+                signal = 'BUY'
+            elif rsi > request.rsi_overbought and position > 0:
+                signal = 'SELL'
 
             if signal == 'BUY' and balance > 0:
                 amount = balance / current_price
@@ -180,7 +212,8 @@ async def start_paper_trading(symbol: str = "BTC/USDT"):
         "symbol": symbol,
         "status": "running",
         "start_time": datetime.now(),
-        "trader": PaperTrader(),
+        "balance": 1000.0,
+        "position": 0.0,
         "trades": [],
         "balance_history": []
     }
@@ -199,15 +232,14 @@ async def get_session_status(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found")
 
     session = active_sessions[session_id]
-    trader = session["trader"]
 
     return {
         "session_id": session_id,
         "status": session["status"],
         "symbol": session["symbol"],
         "start_time": session["start_time"].isoformat(),
-        "balance": trader.get_balance(),
-        "position": trader.get_position(),
+        "balance": session["balance"],
+        "position": session["position"],
         "trades": session["trades"]
     }
 
